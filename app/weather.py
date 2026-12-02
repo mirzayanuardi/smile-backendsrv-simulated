@@ -285,6 +285,28 @@ on conflict (plot_id, source, time) do update set
   updated_at           = now()
 """
 
+# Jam lampau dari respons prakiraan (past_days=2) juga disimpan sebagai observasi
+# dengan sumber terpisah. Job arsip hanya jalan sekali sehari pukul 03:00 WIB untuk
+# H-10..H-1, jadi weather_observed_hourly berhenti di akhir hari UTC kemarin. Akibatnya
+# fertigation_rain_config, yang menuntut 24 jam tanpa celah sampai jam sekarang,
+# selalu NULL setelah pukul 06:00 WIB dan gerbang hujan memblokir setiap keputusan.
+# Sumber "open_meteo" dipisah supaya nilai model tidak menyamar sebagai reanalisis:
+# _ARCHIVE_ETO di water_balance.py tetap hanya membaca "open_meteo_archive".
+_OBS_RECENT_UPSERT = """
+insert into public.weather_observed_hourly as w (
+  plot_id, source, time, precipitation_mm, temperature_2m, relative_humidity_2m, et0_fao_mm, updated_at)
+select $1, 'open_meteo', u.ts, u.p, u.t, u.rh, u.e, now()
+  from unnest($2::timestamptz[], $3::float8[], $4::float8[], $5::float8[], $6::float8[])
+       as u(ts, p, t, rh, e)
+on conflict (plot_id, source, time) do update set
+  precipitation_mm     = coalesce(excluded.precipitation_mm, w.precipitation_mm),
+  temperature_2m       = coalesce(excluded.temperature_2m, w.temperature_2m),
+  relative_humidity_2m = coalesce(excluded.relative_humidity_2m, w.relative_humidity_2m),
+  et0_fao_mm           = coalesce(excluded.et0_fao_mm, w.et0_fao_mm),
+  updated_at           = now()
+"""
+
+
 _LAST_TIMES = """
 select (select max(fetched_at) from public.weather_forecast_snapshots) as forecast,
        (select max(updated_at) from public.weather_observed_hourly) as observed
@@ -308,11 +330,15 @@ def coords(row, settings: WXSettings) -> tuple[float, float, bool]:
 
 
 async def write_forecast(conn: asyncpg.Connection, plot_id: uuid.UUID, parsed: ForecastParse,
-                         issued_at: datetime, fetched_at: datetime) -> tuple[int, int, list[str]]:
-    """Dua tulisan terpisah: gagal satu tidak membatalkan yang lain. Kembalikan
-    (baris weather_forecasts, baris snapshot baru, error)."""
+                         issued_at: datetime, fetched_at: datetime) -> tuple[int, int, int, list[str]]:
+    """Tiga tulisan terpisah: gagal satu tidak membatalkan yang lain. Kembalikan
+    (baris weather_forecasts, baris snapshot baru, baris observasi terbaru, error).
+
+    Tulisan ketiga mengisi jam yang sudah lewat (termasuk jam berjalan) ke
+    weather_observed_hourly dengan sumber "open_meteo", supaya gerbang hujan
+    fertigasi punya 24 jam lengkap tanpa menunggu job arsip harian."""
     errors = []
-    wf = snap = 0
+    wf = snap = obs = 0
     c = parsed.current
     try:
         wf = _count(await conn.execute(
@@ -330,7 +356,17 @@ async def write_forecast(conn: asyncpg.Connection, plot_id: uuid.UUID, parsed: F
             [r["wind_speed_10m"] for r in s], [r["shortwave_radiation"] for r in s]))
     except asyncpg.PostgresError as e:
         errors.append(f"snapshot: {type(e).__name__}: {e}"[:300])
-    return wf, snap, errors
+    # Hanya jam yang sudah dimulai. Jam ke depan tetap milik prakiraan, bukan observasi.
+    batas = floor_hour(fetched_at)
+    r = [x for x in c if x["valid_time"] <= batas]
+    if r:
+        try:
+            obs = _count(await conn.execute(
+                _OBS_RECENT_UPSERT, plot_id, [x["valid_time"] for x in r], [x["rain"] for x in r],
+                [x["temp"] for x in r], [x["rh"] for x in r], [x["eto"] for x in r]))
+        except asyncpg.PostgresError as e:
+            errors.append(f"observed_recent: {type(e).__name__}: {e}"[:300])
+    return wf, snap, obs, errors
 
 
 async def sync_forecasts(conn: asyncpg.Connection, meteo: OpenMeteo, now: datetime | None = None,
@@ -339,7 +375,8 @@ async def sync_forecasts(conn: asyncpg.Connection, meteo: OpenMeteo, now: dateti
     dipanggil di awal siklus neraca air dan kegagalannya cukup dicatat di log."""
     started = time.perf_counter()
     now = now or datetime.now(timezone.utc)
-    stats = {"plots": 0, "rows_forecast": 0, "rows_snapshot": 0, "errors": []}
+    stats = {"plots": 0, "rows_forecast": 0, "rows_snapshot": 0, "rows_observed_recent": 0,
+             "errors": []}
     try:
         plots = await conn.fetch(_ALL_PLOTS, plot_ids)
     except asyncpg.PostgresError as e:
@@ -350,7 +387,7 @@ async def sync_forecasts(conn: asyncpg.Connection, meteo: OpenMeteo, now: dateti
         try:
             data = await meteo.forecast(lat, lng)
             parsed = parse_forecast(data, now)
-            wf, snap, errs = await write_forecast(conn, p["id"], parsed, now, now)
+            wf, snap, obs, errs = await write_forecast(conn, p["id"], parsed, now, now)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 - neraca air tetap jalan
@@ -359,12 +396,14 @@ async def sync_forecasts(conn: asyncpg.Connection, meteo: OpenMeteo, now: dateti
         stats["plots"] += 1
         stats["rows_forecast"] += wf
         stats["rows_snapshot"] += snap
+        stats["rows_observed_recent"] += obs
         stats["errors"] += [f"{p['id']}: {x}" for x in errs]
         if defaulted:
             stats["errors"].append(f"{p['id']}: koordinat kosong, dipakai WB_DEFAULT_LAT/LNG")
     stats["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
     log_json(event="forecast_snapshot", issued_at=floor_hour(now), plots=stats["plots"],
              rows_forecast=stats["rows_forecast"], rows_snapshot=stats["rows_snapshot"],
+             rows_observed_recent=stats["rows_observed_recent"],
              duration_ms=stats["duration_ms"], errors=stats["errors"] or None)
     return stats
 

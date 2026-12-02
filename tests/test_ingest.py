@@ -216,7 +216,7 @@ async def test_data_before_event_gives_identical_result(client, admin):
     await client.post(R, content=readings_csv(make_rows(5)), headers=headers())
     expected = await _final_state(admin)
 
-    await admin.execute("truncate public.sensor_raw_readings, public.clock_events")
+    await admin.execute("truncate public.calibrated_sensor_raw_readings, public.sensor_raw_readings, public.clock_events cascade")
     r = await client.post(R, content=readings_csv(make_rows(5)), headers=headers())
     assert r.json()["inserted"] == 5
     assert all(s == "unverified" for _, _, s in await _final_state(admin))
@@ -252,7 +252,7 @@ async def test_start_verified_linear_correction(client, admin):
         for m in (0, 30, 59)
     ]
     for order in ("event-first", "data-first"):
-        await admin.execute("truncate public.sensor_raw_readings, public.clock_events")
+        await admin.execute("truncate public.calibrated_sensor_raw_readings, public.sensor_raw_readings, public.clock_events cascade")
         if order == "event-first":
             await client.post(E, content=events_csv([event]), headers=headers())
         await client.post(R, content=readings_csv(rows), headers=headers())

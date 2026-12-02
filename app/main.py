@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 
-from . import actuator, db, dispatcher, water_balance, weather
+from . import actuator, db, dispatcher, fertigation, water_balance, weather
 from .auth import AuthError, NodeAuth
 from .csvparse import BadRequest, parse_actuations, parse_events, parse_readings
 from .jsonlog import log_json as _log_json
@@ -104,6 +104,9 @@ def create_app(
             tasks.append(asyncio.create_task(water_balance.run_forever(app.state.db, wb_settings, meteo)))
         if weather_observed_enabled:
             tasks.append(asyncio.create_task(weather.run_observed_forever(app.state.db, wx_settings)))
+        if os.environ.get("FERTIGATION_ENABLED", "").strip().lower() in ("1", "true", "ya"):
+            tasks.append(asyncio.create_task(fertigation.run_forever(
+                app.state.db, float(os.environ.get("FERTIGATION_INTERVAL_S", "300")))))
         yield
         for task in tasks:
             task.cancel()

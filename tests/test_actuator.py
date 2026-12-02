@@ -562,8 +562,9 @@ FERT_NORMAL = FertigationSettings(auto_statuses=frozenset({"normal"}))
 async def new_recommendation(admin, pump_s=None, n=None, p2o5=None, k2o=None):
     return await admin.fetchval(
         "insert into public.fertigation_recommendations (plot_id, model_id, recommendation_timestamp, "
-        "pump_duration_seconds, target_n_g, target_p2o5_g, target_k2o_g, status, reason) "
-        "values ($1, $2, now(), $3, $4, $5, $6, 'normal', 'EC rendah') returning id",
+        "pump_duration_seconds, target_n_g, target_p2o5_g, target_k2o_g, status, reason, "
+        "approval_status) "
+        "values ($1, $2, now(), $3, $4, $5, $6, 'normal', 'EC rendah', 'approved') returning id",
         PLOT, MODEL, pump_s, n, p2o5, k2o)
 
 
@@ -600,7 +601,21 @@ async def test_dispatcher_fertigation_dose_from_target_grams(admin, ingest):
     c = await command_row(admin, d.command_id)
     assert (c["dose_s"], c["water_s"], c["nutrient_batch_id"]) == (expected, 30 + expected + 30, batch)
     r = await recommendation(admin, rid)
-    assert (r["dispatched_command_id"], r["nutrient_batch_id"], r["dispatch_note"]) == (d.command_id, batch, None)
+    assert (r["nutrient_batch_id"], r["dispatch_note"]) == (batch, None)
+    # Penanda "sudah terkirim" tidak lagi berupa kolom di rekomendasi (kolom itu
+    # tidak ada di Supabase). Keterikatan dibaca dari perintahnya sendiri.
+    assert await admin.fetchval(
+        "select count(*) from public.actuator_commands where fertigation_recommendation_id = $1", rid) == 1
+    assert await admin.fetchval(
+        "select fertigation_recommendation_id from public.actuator_commands where id = $1",
+        d.command_id) == rid
+
+    # Perintah sudah selesai: rekomendasi yang sama tetap tidak dikirim ulang,
+    # karena keterikatan perintah sudah ada.
+    await admin.execute(
+        "update public.actuator_commands set status = 'executed', finished_at = now() where id = $1",
+        d.command_id)
+    assert (await dispatcher.run_cycle(ingest, FERT_NORMAL, now=at_wib(7)))["decisions"] == []
 
 
 async def test_dispatcher_fertigation_no_active_batch(admin, ingest):
@@ -624,7 +639,10 @@ async def test_dispatcher_fertigation_dose_too_long(admin, ingest):
     [d] = (await dispatcher.run_cycle(ingest, FERT_NORMAL, now=at_wib(7)))["decisions"]
     assert (d.result, d.dose_s, d.water_s) == ("dose_too_long", 167, 227)
     r = await recommendation(admin, rid)
-    assert (r["dispatch_note"], r["nutrient_batch_id"], r["dispatched_command_id"]) == ("dose_too_long", batch, None)
+    assert (r["dispatch_note"], r["nutrient_batch_id"]) == ("dose_too_long", batch)
+    # Tidak ada perintah yang terikat, sama seperti dispatched_command_id is null dulu.
+    assert await admin.fetchval(
+        "select count(*) from public.actuator_commands where fertigation_recommendation_id = $1", rid) == 0
     assert await admin.fetchval("select count(*) from public.actuator_commands") == 0
 
 

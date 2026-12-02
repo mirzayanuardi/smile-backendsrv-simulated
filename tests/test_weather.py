@@ -296,3 +296,68 @@ async def test_health_weather_fields(client, admin):
     body = (await client.get("/v1/health")).json()
     assert datetime.fromisoformat(body["last_forecast_snapshot_at"]) == datetime(2026, 10, 19, 0, 5, tzinfo=timezone.utc)
     assert datetime.fromisoformat(body["last_observed_weather_at"]) == datetime(2026, 10, 18, 20, tzinfo=timezone.utc)
+
+# --- A2: observasi jam lampau dari prakiraan ---------------------------------------
+
+async def test_sync_mengisi_observasi_jam_lampau(admin, ingest):
+    """Gerbang hujan fertigasi butuh 24 jam tanpa celah sampai jam sekarang.
+
+    Job arsip harian (03:00 WIB, H-10..H-1) berhenti di akhir hari UTC kemarin,
+    sehingga fertigation_rain_config mengembalikan NULL setelah pukul 06:00 WIB.
+    Karena itu jam lampau dari respons prakiraan (past_days=2) disimpan juga,
+    dengan sumber terpisah supaya tidak menyamar sebagai reanalisis.
+    """
+    stats = await weather.sync_forecasts(ingest, FakeOpenMeteo(rain=0.7).client(), NOW)
+    assert stats["errors"] == []
+    assert stats["rows_observed_recent"] == 49          # 48 jam lampau + jam berjalan
+
+    rows = await admin.fetch(
+        "select time, precipitation_mm, source from public.weather_observed_hourly "
+        "where source = 'open_meteo' order by time")
+    batas = wb.floor_hour(NOW)
+    assert len(rows) == 49
+    assert rows[0]["time"] == batas - 48 * H
+    assert rows[-1]["time"] == batas                    # jam berjalan ikut, bukan jam depan
+    assert {r["precipitation_mm"] for r in rows} == {0.7}
+
+    # arsip tetap terpisah: belum ada baris archive di sini, dan nama sumbernya beda
+    arsip = await admin.fetchval(
+        "select count(*) from public.weather_observed_hourly where source = 'open_meteo_archive'")
+    assert arsip == 0
+
+
+async def test_observasi_prakiraan_tidak_menimpa_arsip(admin, ingest):
+    """Sumber 'open_meteo' dan 'open_meteo_archive' hidup berdampingan.
+
+    water_balance._ARCHIVE_ETO hanya membaca 'open_meteo_archive', jadi nilai
+    model tidak boleh masuk ke neraca air lewat jalur itu.
+    """
+    await weather.run_observed_cycle(ingest, FakeOpenMeteo(archive_eto=0.12).client(),
+                                     start=date(2026, 10, 13), end=date(2026, 10, 14))
+    n_arsip = await admin.fetchval(
+        "select count(*) from public.weather_observed_hourly where source = 'open_meteo_archive'")
+    assert n_arsip == 48
+
+    stats = await weather.sync_forecasts(ingest, FakeOpenMeteo(eto=0.2).client(), NOW)
+    assert stats["rows_observed_recent"] == 49
+
+    per_sumber = dict(await admin.fetch(
+        "select source, count(*) as n from public.weather_observed_hourly group by source"))
+    assert per_sumber == {"open_meteo_archive": 48, "open_meteo": 49}
+
+    # ETo arsip tidak tersentuh nilai prakiraan
+    eto_arsip = await admin.fetch(
+        "select distinct et0_fao_mm from public.weather_observed_hourly "
+        "where source = 'open_meteo_archive'")
+    assert {r["et0_fao_mm"] for r in eto_arsip} == {0.12}
+
+    # Revisi reanalisis berikutnya mengubah baris archive saja
+    await weather.run_observed_cycle(ingest, FakeOpenMeteo(archive_eto=0.3).client(),
+                                     start=date(2026, 10, 13), end=date(2026, 10, 14))
+    eto_arsip = await admin.fetch(
+        "select distinct et0_fao_mm from public.weather_observed_hourly "
+        "where source = 'open_meteo_archive'")
+    assert {r["et0_fao_mm"] for r in eto_arsip} == {0.3}
+    per_sumber = dict(await admin.fetch(
+        "select source, count(*) as n from public.weather_observed_hourly group by source"))
+    assert per_sumber == {"open_meteo_archive": 48, "open_meteo": 49}

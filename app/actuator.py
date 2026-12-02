@@ -329,11 +329,11 @@ def _insert_fertigation_sql(s: ActuatorSchema) -> str:
     return f"""
 insert into public.fertigation_actions (
   node_id, plot_id, command_id, device_event_id, execution_timestamp, execution_timestamp_raw,
-  clock_segment, recommendation_id, actual_duration_sec, actual_volume, pump_action,
+  clock_segment, actual_duration_sec, actual_volume, pump_action,
   execution_status, executed_by, detail, nutrient_batch_id
 ) values (
-  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'on',
-  $11::text::{s.fert_exec_type}, $12::text::{s.executed_by_type}, $13, $14
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, 'on',
+  $10::text::{s.fert_exec_type}, $11::text::{s.executed_by_type}, $12, $13
 )
 on conflict (node_id, device_event_id) where device_event_id is not null do nothing
 returning 1
@@ -418,7 +418,6 @@ async def ingest_actuations(
                         )
                         got = await conn.fetchval(
                             ins_fert, node_id, plot_id, a.cmd_id, a.ev_id, ts, a.ts_start, a.clk,
-                            cmd["fertigation_recommendation_id"] if cmd else None,
                             a.dose_s, dose_l, exec_status,
                             fert.executed_by.get(triggered_by), a.detail,
                             cmd["nutrient_batch_id"] if cmd else None,

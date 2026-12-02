@@ -72,7 +72,9 @@ join lateral (
     from public.fertigation_recommendations r
    where r.plot_id = n.plot_id
      and r.status::text = any($1::text[])
-     and r.dispatched_command_id is null
+     and r.approval_status = 'approved'
+     and not exists (select 1 from public.actuator_commands ac
+                      where ac.fertigation_recommendation_id = r.id)
      and r.dispatch_note is null
      and r.created_at > now() - interval '30 minutes'
    order by r.created_at desc
@@ -130,18 +132,28 @@ returning id
 """
 
 # $3 = larutan yang dipakai menghitung dosis (hanya fertigasi).
-_MARK = {
+# Elemen pertama = penanda "sudah terkirim" setelah command dibuat. Irigasi punya
+# irrigation_predictions.dispatched_command_id. fertigation_recommendations tidak
+# punya kolom itu di Supabase, jadi penandanya None: keterikatan dibaca dari
+# actuator_commands.fertigation_recommendation_id (lihat _FERTIGATION_CANDIDATES).
+_MARK: dict[str, tuple[str | None, str]] = {
     "irrigation": (
         "update public.irrigation_predictions set dispatched_command_id = $2 where id = $1",
         "update public.irrigation_predictions set dispatch_note = $2 where id = $1",
     ),
     "fertigation": (
-        "update public.fertigation_recommendations"
-        " set dispatched_command_id = $2, nutrient_batch_id = coalesce($3, nutrient_batch_id) where id = $1",
+        None,
         "update public.fertigation_recommendations"
         " set dispatch_note = $2, nutrient_batch_id = coalesce($3, nutrient_batch_id) where id = $1",
     ),
 }
+
+# Setelah perintah fertigasi dibuat, satu-satunya yang ditulis ke rekomendasi
+# adalah larutan yang dipakai.
+_SET_BATCH = (
+    "update public.fertigation_recommendations"
+    " set nutrient_batch_id = coalesce($2, nutrient_batch_id) where id = $1"
+)
 
 
 def round_half_up(x: float) -> int:
@@ -303,7 +315,11 @@ async def _decide(conn: asyncpg.Connection, channel: str, row, now: datetime,
     except (asyncpg.RaiseError, asyncpg.IntegrityConstraintViolationError) as e:
         return await note("rejected", f"rejected: {e}"[:300])
 
-    await conn.execute(set_cmd, row["ref_id"], d.command_id, *mark_args())
+    if channel == "irrigation":
+        await conn.execute(set_cmd, row["ref_id"], d.command_id)
+    else:
+        # Rekomendasi fertigasi tidak punya kolom penanda kirim di Supabase.
+        await conn.execute(_SET_BATCH, row["ref_id"], d.batch_id)
     d.result = "clamped" if plan.clamped_from is not None else "dispatched"
     return d
 

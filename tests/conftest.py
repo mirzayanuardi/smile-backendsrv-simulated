@@ -67,6 +67,8 @@ async def _setup_database() -> None:
         # Idempoten: dijalankan dua kali tidak boleh gagal.
         await conn.execute((ROOT / "docs" / "migration_v12_arsip_cuaca.sql").read_text())
         await conn.execute((ROOT / "tests" / "schema_pending.sql").read_text())
+        # Skema fertigasi yang ada di Supabase tetapi tidak di migrasi repo.
+        await conn.execute((ROOT / "tests" / "schema_fertigation.sql").read_text())
     finally:
         await conn.close()
 
@@ -80,8 +82,8 @@ def database():
 async def admin():
     conn = await asyncpg.connect(ADMIN_TEST_DSN)
     await conn.execute(
-        "truncate public.sensor_raw_readings, public.clock_events, public.ingest_rejects, "
-        "public.calibrated_sensor_raw_readings restart identity"
+        "truncate public.calibrated_sensor_raw_readings, public.sensor_raw_readings, "
+        "public.clock_events, public.ingest_rejects restart identity cascade"
     )
     await conn.execute(
         "truncate public.irrigation_actions, public.fertigation_actions, public.actuator_commands, "
